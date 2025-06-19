@@ -1,0 +1,48 @@
+[package]
+name = "automcp"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# HTTP client for API calls (also needed by MCP SDK)
+reqwest = { version = "0.11", features = ["json", "stream", "default-tls"] }
+
+# Official MCP SDK
+rmcp = { git = "https://github.com/modelcontextprotocol/rust-sdk.git", features = [
+    "server",
+    "transport-io",
+    "transport-streamable-http-server",
+    "transport-worker"
+] }
+
+# HTTP and async runtime
+tokio = { version = "1.0", features = ["full"] }
+axum = "0.7"
+tower = "0.4"
+tower-http = { version = "0.5", features = ["cors"] }
+hyper = { version = "1.0", features = ["full"] }
+
+# JSON handling
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+# OpenAPI/Swagger parsing
+openapiv3 = "1.0"
+
+# Error handling
+anyhow = "1.0"
+thiserror = "1.0"
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+# URL parsing
+url = "2.4"
+
+# String manipulation
+regex = "1.0"
+
+# Async trait support
+async-trait = "0.1"
+
