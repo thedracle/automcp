@@ -43,6 +43,9 @@ url = "2.4"
 # String manipulation
 regex = "1.0"
 
+# Base64 encoding for basic auth
+base64 = "0.21"
+
 # Async trait support
 async-trait = "0.1"
 

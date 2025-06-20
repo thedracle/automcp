@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use base64::{engine::general_purpose, Engine as _};
 use openapiv3::{OpenAPI, ReferenceOr};
 use regex::Regex;
 use reqwest::Client;
@@ -794,6 +795,27 @@ impl DynamicApiServer {
                 }
             }
         }
+
+        // Handle API key authentication in query parameters
+        if let Some(security_info) = &tool.security_info {
+            for scheme in &security_info.schemes {
+                if let SecuritySchemeDetails::ApiKey {
+                    location,
+                    parameter_name,
+                } = &scheme.details
+                {
+                    if location == "query" {
+                        let auth_param_name = format!("auth_{}", scheme.name.to_lowercase());
+                        if let Some(api_key) =
+                            args_obj.get(&auth_param_name).and_then(|v| v.as_str())
+                        {
+                            query_params.push(format!("{}={}", parameter_name, api_key));
+                        }
+                    }
+                }
+            }
+        }
+
         if !query_params.is_empty() {
             url.push('?');
             url.push_str(&query_params.join("&"));
@@ -808,6 +830,66 @@ impl DynamicApiServer {
             "PATCH" => self.http_client.patch(&url),
             _ => return Err(anyhow::anyhow!("Unsupported HTTP method: {}", tool.method)),
         };
+
+        // Handle authentication headers
+        if let Some(security_info) = &tool.security_info {
+            for scheme in &security_info.schemes {
+                let auth_param_name = format!("auth_{}", scheme.name.to_lowercase());
+
+                if let Some(auth_value) = args_obj.get(&auth_param_name).and_then(|v| v.as_str()) {
+                    match &scheme.details {
+                        SecuritySchemeDetails::ApiKey {
+                            location,
+                            parameter_name,
+                        } => {
+                            if location == "header" {
+                                request_builder =
+                                    request_builder.header(parameter_name, auth_value);
+                            }
+                            // Query parameter API keys are handled above
+                        }
+                        SecuritySchemeDetails::Http {
+                            scheme: http_scheme,
+                            ..
+                        } => {
+                            match http_scheme.as_str() {
+                                "bearer" => {
+                                    request_builder = request_builder
+                                        .header("Authorization", format!("Bearer {}", auth_value));
+                                }
+                                "basic" => {
+                                    // For basic auth, we expect username:password format
+                                    let encoded = general_purpose::STANDARD.encode(auth_value);
+                                    request_builder = request_builder
+                                        .header("Authorization", format!("Basic {}", encoded));
+                                }
+                                _ => {
+                                    // For other HTTP schemes, use the scheme as-is
+                                    request_builder = request_builder.header(
+                                        "Authorization",
+                                        format!("{} {}", http_scheme, auth_value),
+                                    );
+                                }
+                            }
+                        }
+                        SecuritySchemeDetails::OAuth2 { .. } => {
+                            // OAuth2 tokens are typically sent as Bearer tokens
+                            request_builder = request_builder
+                                .header("Authorization", format!("Bearer {}", auth_value));
+                        }
+                        SecuritySchemeDetails::OpenIdConnect { .. } => {
+                            // OpenID Connect tokens are also typically sent as Bearer tokens
+                            request_builder = request_builder
+                                .header("Authorization", format!("Bearer {}", auth_value));
+                        }
+                        SecuritySchemeDetails::MutualTLS => {
+                            // mTLS requires client certificate configuration, which we can't handle via parameters
+                            // This would need to be configured at the HTTP client level
+                        }
+                    }
+                }
+            }
+        }
 
         // Add body for POST/PUT/PATCH requests
         if matches!(tool.method.as_str(), "POST" | "PUT" | "PATCH") {
@@ -1193,6 +1275,7 @@ impl ServerHandler for DynamicApiServer {
             let mut properties = serde_json::Map::new();
             let mut required = Vec::new();
 
+            // Add regular API parameters
             for param in &tool.parameters {
                 let param_schema = match param.parameter_type.as_str() {
                     "path" => {
@@ -1230,6 +1313,152 @@ impl ServerHandler for DynamicApiServer {
                 properties.insert(param.name.clone(), param_schema);
             }
 
+            // Add authentication parameters based on security info
+            if let Some(security_info) = &tool.security_info {
+                // Check if there are global security requirements or if any schemes are available
+                let has_security =
+                    !security_info.schemes.is_empty() || !security_info.global_security.is_empty();
+
+                if has_security {
+                    // Add an auth group for better organization
+                    for scheme in &security_info.schemes {
+                        match &scheme.details {
+                            SecuritySchemeDetails::ApiKey {
+                                location,
+                                parameter_name,
+                            } => {
+                                let auth_param_name =
+                                    format!("auth_{}", scheme.name.to_lowercase());
+                                let description = match location.as_str() {
+                                    "header" => format!(
+                                        "API Key for {} (sent in {} header '{}')",
+                                        scheme.description.as_deref().unwrap_or(&scheme.name),
+                                        location,
+                                        parameter_name
+                                    ),
+                                    "query" => format!(
+                                        "API Key for {} (sent as query parameter '{}')",
+                                        scheme.description.as_deref().unwrap_or(&scheme.name),
+                                        parameter_name
+                                    ),
+                                    _ => format!(
+                                        "API Key for {}",
+                                        scheme.description.as_deref().unwrap_or(&scheme.name)
+                                    ),
+                                };
+
+                                properties.insert(
+                                    auth_param_name,
+                                    serde_json::json!({
+                                        "type": "string",
+                                        "description": description,
+                                        "format": "password"
+                                    }),
+                                );
+                            }
+                            SecuritySchemeDetails::Http {
+                                scheme: http_scheme,
+                                bearer_format,
+                            } => {
+                                let auth_param_name =
+                                    format!("auth_{}", scheme.name.to_lowercase());
+                                let description = match http_scheme.as_str() {
+                                    "bearer" => {
+                                        if let Some(format) = bearer_format {
+                                            format!(
+                                                "Bearer token for {} (format: {})",
+                                                scheme
+                                                    .description
+                                                    .as_deref()
+                                                    .unwrap_or(&scheme.name),
+                                                format
+                                            )
+                                        } else {
+                                            format!(
+                                                "Bearer token for {}",
+                                                scheme
+                                                    .description
+                                                    .as_deref()
+                                                    .unwrap_or(&scheme.name)
+                                            )
+                                        }
+                                    }
+                                    "basic" => format!(
+                                        "Basic auth credentials for {} (format: username:password)",
+                                        scheme.description.as_deref().unwrap_or(&scheme.name)
+                                    ),
+                                    _ => format!(
+                                        "{} authentication for {}",
+                                        http_scheme,
+                                        scheme.description.as_deref().unwrap_or(&scheme.name)
+                                    ),
+                                };
+
+                                properties.insert(
+                                    auth_param_name,
+                                    serde_json::json!({
+                                        "type": "string",
+                                        "description": description,
+                                        "format": "password"
+                                    }),
+                                );
+                            }
+                            SecuritySchemeDetails::OAuth2 { flows: _ } => {
+                                let auth_param_name =
+                                    format!("auth_{}", scheme.name.to_lowercase());
+                                let description = format!(
+                                    "OAuth2 access token for {}",
+                                    scheme.description.as_deref().unwrap_or(&scheme.name)
+                                );
+
+                                properties.insert(
+                                    auth_param_name,
+                                    serde_json::json!({
+                                        "type": "string",
+                                        "description": description,
+                                        "format": "password"
+                                    }),
+                                );
+                            }
+                            SecuritySchemeDetails::OpenIdConnect { connect_url: _ } => {
+                                let auth_param_name =
+                                    format!("auth_{}", scheme.name.to_lowercase());
+                                let description = format!(
+                                    "OpenID Connect token for {}",
+                                    scheme.description.as_deref().unwrap_or(&scheme.name)
+                                );
+
+                                properties.insert(
+                                    auth_param_name,
+                                    serde_json::json!({
+                                        "type": "string",
+                                        "description": description,
+                                        "format": "password"
+                                    }),
+                                );
+                            }
+                            SecuritySchemeDetails::MutualTLS => {
+                                // For mTLS, we can't easily handle this via parameters
+                                // This would require client certificate configuration
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Enhanced description to include security information
+            let mut enhanced_description = tool.description.clone();
+            if let Some(security_info) = &tool.security_info {
+                if !security_info.schemes.is_empty() {
+                    let auth_types: Vec<String> = security_info
+                        .schemes
+                        .iter()
+                        .map(|s| s.scheme_type.clone())
+                        .collect();
+                    enhanced_description.push_str(&format!(" [Auth: {}]", auth_types.join(", ")));
+                }
+            }
+
             let input_schema = serde_json::json!({
                 "$schema": "http://json-schema.org/draft-07/schema#",
                 "type": "object",
@@ -1241,7 +1470,7 @@ impl ServerHandler for DynamicApiServer {
 
             tools.push(Tool {
                 name: name.clone().into(),
-                description: Some(tool.description.clone().into()),
+                description: Some(enhanced_description.into()),
                 input_schema: Arc::new(as_json_object),
                 annotations: None,
             });

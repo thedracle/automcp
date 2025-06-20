@@ -77,6 +77,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
+ "base64 0.21.7",
  "hyper 1.6.0",
  "openapiv3",
  "regex",
