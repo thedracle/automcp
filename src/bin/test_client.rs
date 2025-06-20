@@ -1,7 +1,7 @@
 use anyhow::Result;
 use reqwest;
 use serde_json::{json, Value};
-use tracing::{info, error, warn};
+use tracing::{error, info, warn};
 
 fn parse_sse_data(text: &str) -> Option<String> {
     // Parse SSE format: "data: {...}\n\n"
@@ -53,7 +53,7 @@ async fn main() -> Result<()> {
         .await?;
 
     let init_status = init_response.status();
-    
+
     // Check for session ID in headers
     if let Some(session_header) = init_response.headers().get("Mcp-Session-Id") {
         if let Ok(session_str) = session_header.to_str() {
@@ -61,7 +61,7 @@ async fn main() -> Result<()> {
             info!("Received session ID: {}", session_str);
         }
     }
-    
+
     let init_text = init_response.text().await?;
     info!("Initialize response status: {}", init_status);
     info!("Initialize response body: {}", init_text);
@@ -93,18 +93,18 @@ async fn main() -> Result<()> {
         .post(server_url)
         .header("Content-Type", "application/json")
         .header("Accept", "application/json, text/event-stream");
-    
+
     // Add session ID if we have one
     if let Some(ref sid) = session_id {
         notif_request = notif_request.header("Mcp-Session-Id", sid);
     }
 
-    let notif_response = notif_request
-        .json(&initialized_notification)
-        .send()
-        .await?;
+    let notif_response = notif_request.json(&initialized_notification).send().await?;
 
-    info!("Initialized notification response status: {}", notif_response.status());
+    info!(
+        "Initialized notification response status: {}",
+        notif_response.status()
+    );
     let notif_text = notif_response.text().await?;
     if !notif_text.is_empty() {
         info!("Initialized notification response body: {}", notif_text);
@@ -123,16 +123,13 @@ async fn main() -> Result<()> {
         .post(server_url)
         .header("Content-Type", "application/json")
         .header("Accept", "application/json, text/event-stream");
-    
+
     // Add session ID if we have one
     if let Some(ref sid) = session_id {
         tools_request = tools_request.header("Mcp-Session-Id", sid);
     }
 
-    let tools_response = tools_request
-        .json(&list_tools_request)
-        .send()
-        .await?;
+    let tools_response = tools_request.json(&list_tools_request).send().await?;
 
     let tools_status = tools_response.status();
     let tools_text = tools_response.text().await?;
@@ -151,14 +148,14 @@ async fn main() -> Result<()> {
             if let Some(result) = json_response.get("result") {
                 if let Some(tools) = result.get("tools") {
                     info!("Available tools: {:#}", tools);
-                    
+
                     // Check if load_api tool exists
                     if let Some(tools_array) = tools.as_array() {
                         if let Some(_load_api_tool) = tools_array.iter().find(|tool| {
                             tool.get("name").and_then(|n| n.as_str()) == Some("load_api")
                         }) {
                             info!("Found load_api tool! Testing it...");
-                            
+
                             // Step 4: Test the load_api tool
                             let call_tool_request = json!({
                                 "jsonrpc": "2.0",
@@ -176,16 +173,14 @@ async fn main() -> Result<()> {
                                 .post(server_url)
                                 .header("Content-Type", "application/json")
                                 .header("Accept", "application/json, text/event-stream");
-                            
+
                             // Add session ID if we have one
                             if let Some(ref sid) = session_id {
                                 tool_request = tool_request.header("Mcp-Session-Id", sid);
                             }
 
-                            let tool_response = tool_request
-                                .json(&call_tool_request)
-                                .send()
-                                .await?;
+                            let tool_response =
+                                tool_request.json(&call_tool_request).send().await?;
 
                             let tool_status = tool_response.status();
                             let tool_text = tool_response.text().await?;
@@ -200,7 +195,9 @@ async fn main() -> Result<()> {
                                     tool_text
                                 };
 
-                                if let Ok(json_response) = serde_json::from_str::<Value>(&tool_result) {
+                                if let Ok(json_response) =
+                                    serde_json::from_str::<Value>(&tool_result)
+                                {
                                     info!("Tool call result: {:#}", json_response);
                                 }
                             }
@@ -215,6 +212,63 @@ async fn main() -> Result<()> {
         warn!("tools/list failed with status: {}", tools_status);
     }
 
+    // Step 5: List tools again to see the dynamically generated tools
+    info!("Listing tools again after loading API...");
+    let list_tools_request2 = json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/list",
+        "params": {}
+    });
+
+    let mut tools_request2 = client
+        .post(server_url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream");
+
+    // Add session ID if we have one
+    if let Some(ref sid) = session_id {
+        tools_request2 = tools_request2.header("Mcp-Session-Id", sid);
+    }
+
+    let tools_response2 = tools_request2.json(&list_tools_request2).send().await?;
+
+    let tools_status2 = tools_response2.status();
+    let tools_text2 = tools_response2.text().await?;
+    info!(
+        "tools/list (after API load) response status: {}",
+        tools_status2
+    );
+
+    if tools_status2.is_success() {
+        // Parse the SSE response
+        let tools_result2 = if let Some(data) = parse_sse_data(&tools_text2) {
+            data
+        } else {
+            tools_text2
+        };
+
+        if let Ok(json_response) = serde_json::from_str::<Value>(&tools_result2) {
+            if let Some(result) = json_response.get("result") {
+                if let Some(tools) = result.get("tools") {
+                    if let Some(tools_array) = tools.as_array() {
+                        info!("Found {} tools after loading API!", tools_array.len());
+                        for (i, tool) in tools_array.iter().take(5).enumerate() {
+                            if let Some(name) = tool.get("name").and_then(|n| n.as_str()) {
+                                info!("Tool {}: {}", i + 1, name);
+                            }
+                        }
+                        if tools_array.len() > 5 {
+                            info!("... and {} more tools", tools_array.len() - 5);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        warn!("Second tools/list failed with status: {}", tools_status2);
+    }
+
     info!("Test client finished");
     Ok(())
-} 
+}

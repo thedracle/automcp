@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -5,8 +6,11 @@ use anyhow::{Context, Result};
 use openapiv3::{OpenAPI, ReferenceOr};
 use regex::Regex;
 use reqwest::Client;
-use rmcp::{Error as McpError, model::*, schemars, tool, transport::streamable_http_server::StreamableHttpService, RoleServer, ServerHandler, service::RequestContext};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::{
+    model::*, service::RequestContext, transport::streamable_http_server::StreamableHttpService,
+    Error as McpError, RoleServer, ServerHandler,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::RwLock;
@@ -122,7 +126,6 @@ struct ParameterDefinition {
     param_type: Option<String>,
 }
 
-#[tool(tool_box)]
 impl DynamicApiServer {
     fn new() -> Self {
         Self {
@@ -146,10 +149,8 @@ impl DynamicApiServer {
             .await
             .context("Failed to fetch API list")?;
 
-        let api_list: HashMap<String, ApiGuruApi> = response
-            .json()
-            .await
-            .context("Failed to parse API list")?;
+        let api_list: HashMap<String, ApiGuruApi> =
+            response.json().await.context("Failed to parse API list")?;
 
         let api_info = api_list
             .get(api_name)
@@ -171,41 +172,60 @@ impl DynamicApiServer {
             .context("Failed to fetch OpenAPI spec")?;
 
         let spec_text = spec_response.text().await.context("Failed to read spec")?;
-        let spec_json: serde_json::Value = serde_json::from_str(&spec_text).context("Failed to parse spec JSON")?;
+        let spec_json: serde_json::Value =
+            serde_json::from_str(&spec_text).context("Failed to parse spec JSON")?;
 
         // Debug logging
-        info!("Spec version detection - openapi: {:?}, swagger: {:?}", 
-              spec_json.get("openapi"), spec_json.get("swagger"));
+        info!(
+            "Spec version detection - openapi: {:?}, swagger: {:?}",
+            spec_json.get("openapi"),
+            spec_json.get("swagger")
+        );
 
         if let Some(ver) = spec_json.get("openapi") {
             // OpenAPI v3.x
             info!("Parsing as OpenAPI v3.x, version: {}", ver);
-            let openapi_spec: OpenAPI = serde_json::from_value(spec_json).context("Failed to parse OpenAPI v3 spec")?;
-            self.generate_tools_from_openapi(openapi_spec, api_name).await?;
+            let openapi_spec: OpenAPI =
+                serde_json::from_value(spec_json).context("Failed to parse OpenAPI v3 spec")?;
+            self.generate_tools_from_openapi(openapi_spec, api_name)
+                .await?;
         } else if let Some(ver) = spec_json.get("swagger") {
             // Swagger 2.0 (OpenAPI v2)
             info!("Parsing as Swagger 2.0, version: {}", ver);
-            
+
             // Log a sample of the spec for debugging
             let spec_preview = serde_json::to_string_pretty(&spec_json).unwrap_or_default();
             let preview_lines: Vec<_> = spec_preview.lines().take(10).collect();
-            info!("Spec preview (first 10 lines):\n{}", preview_lines.join("\n"));
-            
-            let openapi_v2_spec: OpenApiV2 = serde_json::from_value(spec_json.clone())
-                .map_err(|e| {
+            info!(
+                "Spec preview (first 10 lines):\n{}",
+                preview_lines.join("\n")
+            );
+
+            let openapi_v2_spec: OpenApiV2 =
+                serde_json::from_value(spec_json.clone()).map_err(|e| {
                     info!("Detailed parsing error: {}", e);
                     anyhow::anyhow!("Failed to parse Swagger 2.0 spec: {}", e)
                 })?;
-            self.generate_tools_from_openapi_v2(openapi_v2_spec, api_name).await?;
+            self.generate_tools_from_openapi_v2(openapi_v2_spec, api_name)
+                .await?;
         } else {
             // Log the first few keys to help debug
-            let keys: Vec<_> = spec_json.as_object().map(|obj| obj.keys().take(5).cloned().collect()).unwrap_or_default();
+            let keys: Vec<_> = spec_json
+                .as_object()
+                .map(|obj| obj.keys().take(5).cloned().collect())
+                .unwrap_or_default();
             info!("Unknown spec format. Available keys: {:?}", keys);
-            return Err(anyhow::anyhow!("Unknown OpenAPI/Swagger version. Available keys: {:?}", keys));
+            return Err(anyhow::anyhow!(
+                "Unknown OpenAPI/Swagger version. Available keys: {:?}",
+                keys
+            ));
         }
 
-        info!("Successfully loaded {} tools for API: {}", 
-              self.tools.read().await.len(), api_name);
+        info!(
+            "Successfully loaded {} tools for API: {}",
+            self.tools.read().await.len(),
+            api_name
+        );
         Ok(())
     }
 
@@ -213,7 +233,8 @@ impl DynamicApiServer {
         let mut tools = self.tools.write().await;
         tools.clear();
 
-        let base_url = openapi.servers
+        let base_url = openapi
+            .servers
             .first()
             .map(|server| server.url.clone())
             .unwrap_or_else(|| "https://api.example.com".to_string());
@@ -246,16 +267,25 @@ impl DynamicApiServer {
         Ok(())
     }
 
-    async fn generate_tools_from_openapi_v2(&self, openapi: OpenApiV2, api_name: &str) -> Result<()> {
+    async fn generate_tools_from_openapi_v2(
+        &self,
+        openapi: OpenApiV2,
+        api_name: &str,
+    ) -> Result<()> {
         info!("Starting v2 tool generation for API: {}", api_name);
         let mut tools = self.tools.write().await;
         tools.clear();
 
-        let base_url = openapi.host
+        let base_url = openapi
+            .host
             .as_ref()
             .map(|host| {
                 let default_scheme = "https".to_string();
-                let scheme = openapi.schemes.as_ref().and_then(|schemes| schemes.first()).unwrap_or(&default_scheme);
+                let scheme = openapi
+                    .schemes
+                    .as_ref()
+                    .and_then(|schemes| schemes.first())
+                    .unwrap_or(&default_scheme);
                 let base = openapi.base_path.as_deref().unwrap_or("");
                 format!("{}://{}{}", scheme, host, base)
             })
@@ -279,7 +309,10 @@ impl DynamicApiServer {
                 ] {
                     if let Some(operation) = op {
                         let tool_name = self.generate_tool_name(api_name, method, path);
-                        let description = operation.summary.clone().unwrap_or_else(|| format!("{} {}", method.to_uppercase(), path));
+                        let description = operation
+                            .summary
+                            .clone()
+                            .unwrap_or_else(|| format!("{} {}", method.to_uppercase(), path));
                         let mut parameters = Vec::new();
                         // Path parameters
                         let path_param_regex = Regex::new(r"\{([^}]+)\}").unwrap();
@@ -297,7 +330,13 @@ impl DynamicApiServer {
                             info!("Found {} parameters for {} {}", params.len(), method, path);
                             for param in params {
                                 match param {
-                                    ParameterV2::Direct { name, location, required, description, .. } => {
+                                    ParameterV2::Direct {
+                                        name,
+                                        location,
+                                        required,
+                                        description,
+                                        ..
+                                    } => {
                                         let parameter_type = match location.as_str() {
                                             "path" => "path",
                                             "query" => "query",
@@ -320,25 +359,34 @@ impl DynamicApiServer {
                                     }
                                     ParameterV2::Reference { reference } => {
                                         // Resolve the reference
-                                        if let Some(ref_name) = reference.strip_prefix("#/parameters/") {
+                                        if let Some(ref_name) =
+                                            reference.strip_prefix("#/parameters/")
+                                        {
                                             if let Some(global_params) = &openapi.parameters {
-                                                if let Some(param_def) = global_params.get(ref_name) {
-                                                    let parameter_type = match param_def.location.as_str() {
-                                                        "path" => "path",
-                                                        "query" => "query",
-                                                        "body" => "body",
-                                                        "formData" => "formData",
-                                                        "header" => "header",
-                                                        _ => "query", // default
-                                                    };
+                                                if let Some(param_def) = global_params.get(ref_name)
+                                                {
+                                                    let parameter_type =
+                                                        match param_def.location.as_str() {
+                                                            "path" => "path",
+                                                            "query" => "query",
+                                                            "body" => "body",
+                                                            "formData" => "formData",
+                                                            "header" => "header",
+                                                            _ => "query", // default
+                                                        };
                                                     // Skip header parameters as they're not suitable for tool input
                                                     if parameter_type != "header" {
                                                         if let Some(param_name) = &param_def.name {
                                                             parameters.push(ApiParameter {
                                                                 name: param_name.clone(),
-                                                                parameter_type: parameter_type.to_string(),
-                                                                required: param_def.required.unwrap_or(false),
-                                                                description: param_def.description.clone(),
+                                                                parameter_type: parameter_type
+                                                                    .to_string(),
+                                                                required: param_def
+                                                                    .required
+                                                                    .unwrap_or(false),
+                                                                description: param_def
+                                                                    .description
+                                                                    .clone(),
                                                             });
                                                         }
                                                     }
@@ -349,7 +397,10 @@ impl DynamicApiServer {
                                                 warn!("No global parameters section found, cannot resolve reference: {}", reference);
                                             }
                                         } else {
-                                            warn!("Invalid parameter reference format: {}", reference);
+                                            warn!(
+                                                "Invalid parameter reference format: {}",
+                                                reference
+                                            );
                                         }
                                     }
                                 }
@@ -371,7 +422,10 @@ impl DynamicApiServer {
         } else {
             info!("No paths found in v2 spec");
         }
-        info!("Completed v2 tool generation. Created {} tools", tools.len());
+        info!(
+            "Completed v2 tool generation. Created {} tools",
+            tools.len()
+        );
         Ok(())
     }
 
@@ -382,10 +436,20 @@ impl DynamicApiServer {
             .replace(['/', '{', '}'], "_")
             .replace("__", "_");
         let clean_path = binding.trim_matches('_');
-        format!("{}_{}_{}", clean_api_name, method.to_lowercase(), clean_path)
+        format!(
+            "{}_{}_{}",
+            clean_api_name,
+            method.to_lowercase(),
+            clean_path
+        )
     }
 
-    fn generate_tool_description(&self, operation: &openapiv3::Operation, method: &str, path: &str) -> String {
+    fn generate_tool_description(
+        &self,
+        operation: &openapiv3::Operation,
+        method: &str,
+        path: &str,
+    ) -> String {
         let summary = operation.summary.as_deref().unwrap_or("");
         let description = operation.description.as_deref().unwrap_or("");
         if !summary.is_empty() {
@@ -397,7 +461,11 @@ impl DynamicApiServer {
         }
     }
 
-    fn extract_parameters(&self, operation: &openapiv3::Operation, path: &str) -> Vec<ApiParameter> {
+    fn extract_parameters(
+        &self,
+        operation: &openapiv3::Operation,
+        path: &str,
+    ) -> Vec<ApiParameter> {
         let mut parameters = Vec::new();
         // Extract path parameters
         let path_param_regex = Regex::new(r"\{([^}]+)\}").unwrap();
@@ -433,23 +501,25 @@ impl DynamicApiServer {
         let tool = tools
             .get(tool_name)
             .ok_or_else(|| anyhow::anyhow!("Tool '{}' not found", tool_name))?;
-        
+
         // Build URL with path parameters
         let mut url = format!("{}{}", tool.base_url, tool.path);
         let empty_map = serde_json::Map::new();
         let args_obj = arguments.as_object().unwrap_or(&empty_map);
-        
+
         // Replace path parameters
         for param in &tool.parameters {
             if param.parameter_type == "path" {
                 let param_value = args_obj
                     .get(&param.name)
                     .and_then(|v| v.as_str())
-                    .ok_or_else(|| anyhow::anyhow!("Missing required path parameter: {}", param.name))?;
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("Missing required path parameter: {}", param.name)
+                    })?;
                 url = url.replace(&format!("{{{}}}", param.name), param_value);
             }
         }
-        
+
         // Build query string
         let mut query_params = Vec::new();
         for param in &tool.parameters {
@@ -465,7 +535,7 @@ impl DynamicApiServer {
             url.push('?');
             url.push_str(&query_params.join("&"));
         }
-        
+
         // Make HTTP request
         let mut request_builder = match tool.method.as_str() {
             "GET" => self.http_client.get(&url),
@@ -475,14 +545,14 @@ impl DynamicApiServer {
             "PATCH" => self.http_client.patch(&url),
             _ => return Err(anyhow::anyhow!("Unsupported HTTP method: {}", tool.method)),
         };
-        
+
         // Add body for POST/PUT/PATCH requests
         if matches!(tool.method.as_str(), "POST" | "PUT" | "PATCH") {
             if let Some(body) = args_obj.get("body") {
                 request_builder = request_builder.json(body);
             }
         }
-        
+
         let response = request_builder
             .send()
             .await
@@ -492,7 +562,7 @@ impl DynamicApiServer {
             .text()
             .await
             .context("Failed to read response body")?;
-        
+
         if status.is_success() {
             // Try to parse as JSON, fallback to text
             match serde_json::from_str::<Value>(&response_text) {
@@ -507,56 +577,8 @@ impl DynamicApiServer {
             ))
         }
     }
-
-    #[tool(description = "Load an API from APIs.guru and generate tools for it")]
-    async fn load_api(
-        &self,
-        #[tool(param)]
-        #[schemars(description = "The name of the API to load from APIs.guru")]
-        api_name: String,
-    ) -> Result<CallToolResult, McpError> {
-        match self.load_api_from_name(&api_name).await {
-            Ok(()) => {
-                let tools = self.tools.read().await;
-                Ok(CallToolResult::success(vec![Content::text(
-                    format!("Successfully loaded API: {} with {} tools", api_name, tools.len())
-                )]))
-            }
-            Err(e) => {
-                Ok(CallToolResult::error(vec![Content::text(
-                    format!("Failed to load API: {}", e)
-                )]))
-            }
-        }
-    }
-
-    #[tool(description = "Call a generated API tool")]
-    async fn call_tool(
-        &self,
-        #[tool(param)]
-        #[schemars(description = "The name of the tool to call")]
-        tool_name: String,
-        #[tool(param)]
-        #[schemars(description = "The arguments for the tool call")]
-        arguments: Value,
-    ) -> Result<CallToolResult, McpError> {
-        match self.call_api_tool(&tool_name, &arguments).await {
-            Ok(result) => {
-                Ok(CallToolResult::success(vec![Content::text(
-                    serde_json::to_string_pretty(&result)
-                        .unwrap_or_else(|_| format!("{:?}", result))
-                )]))
-            }
-            Err(e) => {
-                Ok(CallToolResult::error(vec![Content::text(
-                    format!("Failed to call tool: {}", e)
-                )]))
-            }
-        }
-    }
 }
 
-#[tool(tool_box)]
 impl ServerHandler for DynamicApiServer {
     fn get_info(&self) -> ServerInfo {
         ServerInfo {
@@ -579,26 +601,30 @@ impl ServerHandler for DynamicApiServer {
 
     async fn list_tools(
         &self,
-        _request: ListToolsRequestParam,
+        _request: Option<PaginatedRequestParam>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
         let mut tools = Vec::new();
-        
+
+        let input_schema = serde_json::json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "type": "object",
+            "properties": {
+                "api_name": {
+                    "type": "string",
+                    "description": "The name of the API to load from APIs.guru"
+                }
+            },
+            "required": ["api_name"]
+        });
+
+        let as_json_object = serde_json::from_value::<JsonObject>(input_schema).unwrap();
+
         // Add the built-in load_api tool
         tools.push(Tool {
-            name: "load_api".to_string(),
-            description: Some("Load an API from APIs.guru and generate tools for it".to_string()),
-            input_schema: serde_json::json!({
-                "$schema": "http://json-schema.org/draft-07/schema#",
-                "type": "object",
-                "properties": {
-                    "api_name": {
-                        "type": "string",
-                        "description": "The name of the API to load from APIs.guru"
-                    }
-                },
-                "required": ["api_name"]
-            }),
+            name: "load_api".into(),
+            description: Some("Load an API from APIs.guru and generate tools for it".into()),
+            input_schema: Arc::new(as_json_object),
             annotations: None,
         });
 
@@ -607,7 +633,7 @@ impl ServerHandler for DynamicApiServer {
         for (name, tool) in api_tools.iter() {
             let mut properties = serde_json::Map::new();
             let mut required = Vec::new();
-            
+
             for param in &tool.parameters {
                 let param_schema = match param.parameter_type.as_str() {
                     "path" => {
@@ -645,19 +671,27 @@ impl ServerHandler for DynamicApiServer {
                 properties.insert(param.name.clone(), param_schema);
             }
 
+            let input_schema = serde_json::json!({
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "type": "object",
+                "properties": properties,
+                "required": required
+            });
+
+            let as_json_object = serde_json::from_value::<JsonObject>(input_schema).unwrap();
+
             tools.push(Tool {
-                name: name.clone(),
-                description: Some(tool.description.clone()),
-                input_schema: serde_json::json!({
-                    "$schema": "http://json-schema.org/draft-07/schema#",
-                    "type": "object",
-                    "properties": properties,
-                    "required": required
-                }),
+                name: name.clone().into(),
+                description: Some(tool.description.clone().into()),
+                input_schema: Arc::new(as_json_object),
+                annotations: None,
             });
         }
 
-        Ok(ListToolsResult { tools })
+        Ok(ListToolsResult {
+            tools,
+            next_cursor: None,
+        })
     }
 
     async fn call_tool(
@@ -665,43 +699,43 @@ impl ServerHandler for DynamicApiServer {
         request: CallToolRequestParam,
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        match request.name.as_str() {
+        match request.name.as_ref() {
             "load_api" => {
-                let api_name = request.arguments
+                let api_name = request
+                    .arguments
                     .as_ref()
                     .and_then(|args| args.get("api_name"))
                     .and_then(|v| v.as_str())
-                    .ok_or_else(|| McpError::InvalidRequest("Missing api_name parameter".to_string()))?;
+                    .ok_or_else(|| McpError::invalid_request("Missing api_name parameter", None))?;
 
                 match self.load_api_from_name(api_name).await {
                     Ok(()) => {
                         let tools = self.tools.read().await;
-                        Ok(CallToolResult::success(vec![Content::text(
-                            format!("Successfully loaded API: {} with {} tools", api_name, tools.len())
-                        )]))
+                        Ok(CallToolResult::success(vec![Content::text(format!(
+                            "Successfully loaded API: {} with {} tools",
+                            api_name,
+                            tools.len()
+                        ))]))
                     }
-                    Err(e) => {
-                        Ok(CallToolResult::error(vec![Content::text(
-                            format!("Failed to load API: {}", e)
-                        )]))
-                    }
+                    Err(e) => Ok(CallToolResult::error(vec![Content::text(format!(
+                        "Failed to load API: {}",
+                        e
+                    ))])),
                 }
             }
             tool_name => {
                 // Handle dynamically generated API tools
                 let arguments = request.arguments.unwrap_or_default();
-                match self.call_api_tool(tool_name, &arguments).await {
-                    Ok(result) => {
-                        Ok(CallToolResult::success(vec![Content::text(
-                            serde_json::to_string_pretty(&result)
-                                .unwrap_or_else(|_| format!("{:?}", result))
-                        )]))
-                    }
-                    Err(e) => {
-                        Ok(CallToolResult::error(vec![Content::text(
-                            format!("Failed to call tool: {}", e)
-                        )]))
-                    }
+                let arguments_value = serde_json::to_value(arguments).unwrap();
+                match self.call_api_tool(tool_name, &arguments_value).await {
+                    Ok(result) => Ok(CallToolResult::success(vec![Content::text(
+                        serde_json::to_string_pretty(&result)
+                            .unwrap_or_else(|_| format!("{:?}", result)),
+                    )])),
+                    Err(e) => Ok(CallToolResult::error(vec![Content::text(format!(
+                        "Failed to call tool: {}",
+                        e
+                    ))])),
                 }
             }
         }
@@ -727,9 +761,12 @@ async fn main() -> Result<()> {
     // Create Axum router and serve
     let router = axum::Router::new().nest_service("/mcp", service);
     let tcp_listener = tokio::net::TcpListener::bind(BIND_ADDRESS).await?;
-    
-    info!("Server ready! Connect with MCP Inspector to http://{}/mcp", BIND_ADDRESS);
-    
+
+    info!(
+        "Server ready! Connect with MCP Inspector to http://{}/mcp",
+        BIND_ADDRESS
+    );
+
     let _ = axum::serve(tcp_listener, router)
         .with_graceful_shutdown(async { tokio::signal::ctrl_c().await.unwrap() })
         .await;
