@@ -154,12 +154,69 @@ async fn main() -> Result<()> {
                         if let Some(_load_api_tool) = tools_array.iter().find(|tool| {
                             tool.get("name").and_then(|n| n.as_str()) == Some("load_api")
                         }) {
-                            info!("Found load_api tool! Testing it...");
+                            info!("Found load_api tool! But first, let's test list_apis...");
 
-                            // Step 4: Test the load_api tool
+                            // Step 4a: Test the list_apis tool first
+                            if let Some(_list_apis_tool) = tools_array.iter().find(|tool| {
+                                tool.get("name").and_then(|n| n.as_str()) == Some("list_apis")
+                            }) {
+                                info!("Found list_apis tool! Testing it...");
+
+                                let call_list_apis_request = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 3,
+                                    "method": "tools/call",
+                                    "params": {
+                                        "name": "list_apis",
+                                        "arguments": {
+                                            "category": "ecommerce",
+                                            "limit": 5
+                                        }
+                                    }
+                                });
+
+                                let mut list_apis_request = client
+                                    .post(server_url)
+                                    .header("Content-Type", "application/json")
+                                    .header("Accept", "application/json, text/event-stream");
+
+                                // Add session ID if we have one
+                                if let Some(ref sid) = session_id {
+                                    list_apis_request =
+                                        list_apis_request.header("Mcp-Session-Id", sid);
+                                }
+
+                                let list_apis_response = list_apis_request
+                                    .json(&call_list_apis_request)
+                                    .send()
+                                    .await?;
+
+                                let list_apis_status = list_apis_response.status();
+                                let list_apis_text = list_apis_response.text().await?;
+                                info!("list_apis response status: {}", list_apis_status);
+                                info!("list_apis response body: {}", list_apis_text);
+
+                                // Parse the SSE response if successful
+                                if list_apis_status.is_success() {
+                                    let list_apis_result =
+                                        if let Some(data) = parse_sse_data(&list_apis_text) {
+                                            data
+                                        } else {
+                                            list_apis_text
+                                        };
+
+                                    if let Ok(json_response) =
+                                        serde_json::from_str::<Value>(&list_apis_result)
+                                    {
+                                        info!("list_apis result: {:#}", json_response);
+                                    }
+                                }
+                            }
+
+                            // Step 4b: Now test the load_api tool
                             let call_tool_request = json!({
                                 "jsonrpc": "2.0",
-                                "id": 3,
+                                "id": 4,
                                 "method": "tools/call",
                                 "params": {
                                     "name": "load_api",
@@ -216,7 +273,7 @@ async fn main() -> Result<()> {
     info!("Listing tools again after loading API...");
     let list_tools_request2 = json!({
         "jsonrpc": "2.0",
-        "id": 4,
+        "id": 5,
         "method": "tools/list",
         "params": {}
     });

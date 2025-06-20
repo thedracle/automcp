@@ -577,6 +577,80 @@ impl DynamicApiServer {
             ))
         }
     }
+
+    async fn list_available_apis(
+        &self,
+        category_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Value> {
+        info!("Listing available APIs from APIs.guru");
+
+        // Fetch API list from APIs.guru
+        let api_list_url = "https://api.apis.guru/v2/list.json";
+        let response = self
+            .http_client
+            .get(api_list_url)
+            .send()
+            .await
+            .context("Failed to fetch API list")?;
+
+        let api_list: HashMap<String, ApiGuruApi> =
+            response.json().await.context("Failed to parse API list")?;
+
+        let mut filtered_apis = Vec::new();
+        let mut count = 0;
+
+        for (api_name, api_info) in api_list.iter() {
+            if count >= limit {
+                break;
+            }
+
+            // Get the preferred version info
+            let preferred_version = &api_info.preferred;
+            if let Some(version_info) = api_info.versions.get(preferred_version) {
+                // Apply category filter if specified
+                let matches_category = if let Some(filter) = category_filter {
+                    version_info
+                        .info
+                        .categories
+                        .as_ref()
+                        .map(|cats| {
+                            cats.iter()
+                                .any(|cat| cat.to_lowercase().contains(&filter.to_lowercase()))
+                        })
+                        .unwrap_or(false)
+                } else {
+                    true
+                };
+
+                if matches_category {
+                    let api_summary = serde_json::json!({
+                        "name": api_name,
+                        "title": version_info.info.title,
+                        "description": version_info.info.description.as_deref().unwrap_or("No description available"),
+                        "version": version_info.info.version,
+                        "categories": version_info.info.categories.as_ref().unwrap_or(&vec![]),
+                        "openapi_version": version_info.openapi_ver,
+                        "added": version_info.added,
+                        "updated": version_info.updated,
+                        "link": version_info.link
+                    });
+                    filtered_apis.push(api_summary);
+                    count += 1;
+                }
+            }
+        }
+
+        let result = serde_json::json!({
+            "total_found": filtered_apis.len(),
+            "limit_applied": limit,
+            "category_filter": category_filter,
+            "apis": filtered_apis
+        });
+
+        info!("Found {} APIs matching criteria", filtered_apis.len());
+        Ok(result)
+    }
 }
 
 impl ServerHandler for DynamicApiServer {
@@ -587,7 +661,7 @@ impl ServerHandler for DynamicApiServer {
                 .enable_tools()
                 .build(),
             server_info: Implementation::from_build_env(),
-            instructions: Some("This server dynamically generates MCP tools from OpenAPI specifications fetched from APIs.guru. Use the 'load_api' tool to load an API and generate tools for it.".to_string()),
+            instructions: Some("This server dynamically generates MCP tools from OpenAPI specifications fetched from APIs.guru. Use the 'list_apis' tool to discover available APIs, then use the 'load_api' tool to load an API and generate tools for it.".to_string()),
         }
     }
 
@@ -606,7 +680,38 @@ impl ServerHandler for DynamicApiServer {
     ) -> Result<ListToolsResult, McpError> {
         let mut tools = Vec::new();
 
-        let input_schema = serde_json::json!({
+        // Add the built-in list_apis tool
+        let list_apis_schema = serde_json::json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "type": "object",
+            "properties": {
+                "category": {
+                    "type": "string",
+                    "description": "Optional category filter (e.g., 'ecommerce', 'social', 'financial')"
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum number of APIs to return (default: 50)",
+                    "minimum": 1,
+                    "maximum": 500
+                }
+            },
+            "additionalProperties": false
+        });
+
+        let list_apis_json_object = serde_json::from_value::<JsonObject>(list_apis_schema).unwrap();
+
+        tools.push(Tool {
+            name: "list_apis".into(),
+            description: Some(
+                "List available APIs from APIs.guru with optional category filtering".into(),
+            ),
+            input_schema: Arc::new(list_apis_json_object),
+            annotations: None,
+        });
+
+        // Add the built-in load_api tool
+        let load_api_schema = serde_json::json!({
             "$schema": "http://json-schema.org/draft-07/schema#",
             "type": "object",
             "properties": {
@@ -618,13 +723,12 @@ impl ServerHandler for DynamicApiServer {
             "required": ["api_name"]
         });
 
-        let as_json_object = serde_json::from_value::<JsonObject>(input_schema).unwrap();
+        let load_api_json_object = serde_json::from_value::<JsonObject>(load_api_schema).unwrap();
 
-        // Add the built-in load_api tool
         tools.push(Tool {
             name: "load_api".into(),
             description: Some("Load an API from APIs.guru and generate tools for it".into()),
-            input_schema: Arc::new(as_json_object),
+            input_schema: Arc::new(load_api_json_object),
             annotations: None,
         });
 
@@ -700,6 +804,31 @@ impl ServerHandler for DynamicApiServer {
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         match request.name.as_ref() {
+            "list_apis" => {
+                let category = request
+                    .arguments
+                    .as_ref()
+                    .and_then(|args| args.get("category"))
+                    .and_then(|v| v.as_str());
+
+                let limit = request
+                    .arguments
+                    .as_ref()
+                    .and_then(|args| args.get("limit"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(50) as usize;
+
+                match self.list_available_apis(category, limit).await {
+                    Ok(apis) => Ok(CallToolResult::success(vec![Content::text(
+                        serde_json::to_string_pretty(&apis)
+                            .unwrap_or_else(|_| format!("{:?}", apis)),
+                    )])),
+                    Err(e) => Ok(CallToolResult::error(vec![Content::text(format!(
+                        "Failed to list APIs: {}",
+                        e
+                    ))])),
+                }
+            }
             "load_api" => {
                 let api_name = request
                     .arguments
