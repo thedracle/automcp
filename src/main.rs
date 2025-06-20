@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -54,6 +53,7 @@ struct ApiTool {
     method: String,
     parameters: Vec<ApiParameter>,
     base_url: String,
+    security_info: Option<SecurityInfo>,
 }
 
 #[derive(Debug, Clone)]
@@ -62,6 +62,53 @@ struct ApiParameter {
     parameter_type: String,
     required: bool,
     description: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct SecurityInfo {
+    schemes: Vec<SecurityScheme>,
+    global_security: Vec<SecurityRequirement>,
+}
+
+#[derive(Debug, Clone)]
+struct SecurityScheme {
+    name: String,
+    scheme_type: String, // "apiKey", "http", "oauth2", "openIdConnect", "mutualTLS"
+    description: Option<String>,
+    details: SecuritySchemeDetails,
+}
+
+#[derive(Debug, Clone)]
+enum SecuritySchemeDetails {
+    ApiKey {
+        location: String, // "header", "query", "cookie"
+        parameter_name: String,
+    },
+    Http {
+        scheme: String, // "basic", "bearer", etc.
+        bearer_format: Option<String>,
+    },
+    OAuth2 {
+        flows: Vec<OAuth2Flow>,
+    },
+    OpenIdConnect {
+        connect_url: String,
+    },
+    MutualTLS,
+}
+
+#[derive(Debug, Clone)]
+struct OAuth2Flow {
+    flow_type: String, // "authorizationCode", "clientCredentials", "implicit", "password"
+    authorization_url: Option<String>,
+    token_url: Option<String>,
+    scopes: Vec<(String, String)>, // (scope_name, description)
+}
+
+#[derive(Debug, Clone)]
+struct SecurityRequirement {
+    scheme_name: String,
+    scopes: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -78,6 +125,9 @@ struct OpenApiV2 {
     schemes: Option<Vec<String>>,
     paths: Option<HashMap<String, PathItemV2>>,
     parameters: Option<HashMap<String, ParameterDefinition>>,
+    #[serde(rename = "securityDefinitions")]
+    security_definitions: Option<HashMap<String, SecurityDefinitionV2>>,
+    security: Option<Vec<HashMap<String, Vec<String>>>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -124,6 +174,30 @@ struct ParameterDefinition {
     description: Option<String>,
     #[serde(rename = "type")]
     param_type: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type")]
+enum SecurityDefinitionV2 {
+    #[serde(rename = "apiKey")]
+    ApiKey {
+        name: String,
+        #[serde(rename = "in")]
+        location: String,
+        description: Option<String>,
+    },
+    #[serde(rename = "basic")]
+    Basic { description: Option<String> },
+    #[serde(rename = "oauth2")]
+    OAuth2 {
+        flow: String,
+        #[serde(rename = "authorizationUrl")]
+        authorization_url: Option<String>,
+        #[serde(rename = "tokenUrl")]
+        token_url: Option<String>,
+        scopes: Option<HashMap<String, String>>,
+        description: Option<String>,
+    },
 }
 
 impl DynamicApiServer {
@@ -239,6 +313,9 @@ impl DynamicApiServer {
             .map(|server| server.url.clone())
             .unwrap_or_else(|| "https://api.example.com".to_string());
 
+        // Extract security information
+        let security_info = self.extract_security_info_v3(&openapi);
+
         let paths = &openapi.paths;
         for (path, path_item_ref) in paths.iter() {
             let path_item = match path_item_ref {
@@ -257,6 +334,7 @@ impl DynamicApiServer {
                     method: method.to_uppercase(),
                     parameters,
                     base_url: base_url.clone(),
+                    security_info: security_info.clone(),
                 };
 
                 tools.insert(tool_name.clone(), api_tool);
@@ -265,6 +343,102 @@ impl DynamicApiServer {
         }
 
         Ok(())
+    }
+
+    fn extract_security_info_v3(&self, openapi: &OpenAPI) -> Option<SecurityInfo> {
+        let mut schemes = Vec::new();
+        let mut global_security = Vec::new();
+
+        // Extract security schemes from components
+        if let Some(components) = &openapi.components {
+            for (scheme_name, scheme_ref) in &components.security_schemes {
+                if let ReferenceOr::Item(scheme) = scheme_ref {
+                    let security_scheme = match scheme {
+                        openapiv3::SecurityScheme::APIKey {
+                            location,
+                            name,
+                            description,
+                            ..
+                        } => SecurityScheme {
+                            name: scheme_name.clone(),
+                            scheme_type: "apiKey".to_string(),
+                            description: description.clone(),
+                            details: SecuritySchemeDetails::ApiKey {
+                                location: format!("{:?}", location).to_lowercase(),
+                                parameter_name: name.clone(),
+                            },
+                        },
+                        openapiv3::SecurityScheme::HTTP {
+                            scheme: http_scheme,
+                            bearer_format,
+                            description,
+                            ..
+                        } => SecurityScheme {
+                            name: scheme_name.clone(),
+                            scheme_type: "http".to_string(),
+                            description: description.clone(),
+                            details: SecuritySchemeDetails::Http {
+                                scheme: http_scheme.clone(),
+                                bearer_format: bearer_format.clone(),
+                            },
+                        },
+                        openapiv3::SecurityScheme::OAuth2 {
+                            flows, description, ..
+                        } => {
+                            // For now, just indicate OAuth2 is present without detailed flow parsing
+                            // This avoids field access issues with the openapiv3 crate structure
+                            SecurityScheme {
+                                name: scheme_name.clone(),
+                                scheme_type: "oauth2".to_string(),
+                                description: description.clone(),
+                                details: SecuritySchemeDetails::OAuth2 {
+                                    flows: vec![OAuth2Flow {
+                                        flow_type: "oauth2".to_string(),
+                                        authorization_url: None,
+                                        token_url: None,
+                                        scopes: vec![],
+                                    }],
+                                },
+                            }
+                        }
+                        openapiv3::SecurityScheme::OpenIDConnect {
+                            open_id_connect_url,
+                            description,
+                            ..
+                        } => SecurityScheme {
+                            name: scheme_name.clone(),
+                            scheme_type: "openIdConnect".to_string(),
+                            description: description.clone(),
+                            details: SecuritySchemeDetails::OpenIdConnect {
+                                connect_url: open_id_connect_url.clone(),
+                            },
+                        },
+                    };
+                    schemes.push(security_scheme);
+                }
+            }
+        }
+
+        // Extract global security requirements
+        if let Some(security) = &openapi.security {
+            for security_req in security {
+                for (scheme_name, scopes) in security_req {
+                    global_security.push(SecurityRequirement {
+                        scheme_name: scheme_name.clone(),
+                        scopes: scopes.clone(),
+                    });
+                }
+            }
+        }
+
+        if !schemes.is_empty() || !global_security.is_empty() {
+            Some(SecurityInfo {
+                schemes,
+                global_security,
+            })
+        } else {
+            None
+        }
     }
 
     async fn generate_tools_from_openapi_v2(
@@ -292,6 +466,9 @@ impl DynamicApiServer {
             .unwrap_or_else(|| "https://api.example.com".to_string());
 
         info!("Base URL for v2 API: {}", base_url);
+
+        // Extract security information
+        let security_info = self.extract_security_info_v2(&openapi);
 
         if let Some(paths) = &openapi.paths {
             info!("Found {} paths in v2 spec", paths.len());
@@ -413,6 +590,7 @@ impl DynamicApiServer {
                             method: method.to_uppercase(),
                             parameters,
                             base_url: base_url.clone(),
+                            security_info: security_info.clone(),
                         };
                         tools.insert(tool_name.clone(), api_tool);
                         info!("Created tool: {}", tool_name);
@@ -427,6 +605,91 @@ impl DynamicApiServer {
             tools.len()
         );
         Ok(())
+    }
+
+    fn extract_security_info_v2(&self, openapi: &OpenApiV2) -> Option<SecurityInfo> {
+        let mut schemes = Vec::new();
+        let mut global_security = Vec::new();
+
+        // Extract security definitions
+        if let Some(security_definitions) = &openapi.security_definitions {
+            for (scheme_name, security_def) in security_definitions {
+                let security_scheme = match security_def {
+                    SecurityDefinitionV2::ApiKey {
+                        name,
+                        location,
+                        description,
+                    } => SecurityScheme {
+                        name: scheme_name.clone(),
+                        scheme_type: "apiKey".to_string(),
+                        description: description.clone(),
+                        details: SecuritySchemeDetails::ApiKey {
+                            location: location.clone(),
+                            parameter_name: name.clone(),
+                        },
+                    },
+                    SecurityDefinitionV2::Basic { description } => SecurityScheme {
+                        name: scheme_name.clone(),
+                        scheme_type: "http".to_string(),
+                        description: description.clone(),
+                        details: SecuritySchemeDetails::Http {
+                            scheme: "basic".to_string(),
+                            bearer_format: None,
+                        },
+                    },
+                    SecurityDefinitionV2::OAuth2 {
+                        flow,
+                        authorization_url,
+                        token_url,
+                        scopes,
+                        description,
+                    } => {
+                        let mut oauth_flows = Vec::new();
+                        let scopes_vec: Vec<(String, String)> = scopes
+                            .as_ref()
+                            .map(|s| s.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                            .unwrap_or_default();
+
+                        let oauth_flow = OAuth2Flow {
+                            flow_type: flow.clone(),
+                            authorization_url: authorization_url.clone(),
+                            token_url: token_url.clone(),
+                            scopes: scopes_vec,
+                        };
+                        oauth_flows.push(oauth_flow);
+
+                        SecurityScheme {
+                            name: scheme_name.clone(),
+                            scheme_type: "oauth2".to_string(),
+                            description: description.clone(),
+                            details: SecuritySchemeDetails::OAuth2 { flows: oauth_flows },
+                        }
+                    }
+                };
+                schemes.push(security_scheme);
+            }
+        }
+
+        // Extract global security requirements
+        if let Some(security) = &openapi.security {
+            for security_req in security {
+                for (scheme_name, scopes) in security_req {
+                    global_security.push(SecurityRequirement {
+                        scheme_name: scheme_name.clone(),
+                        scopes: scopes.clone(),
+                    });
+                }
+            }
+        }
+
+        if !schemes.is_empty() || !global_security.is_empty() {
+            Some(SecurityInfo {
+                schemes,
+                global_security,
+            })
+        } else {
+            None
+        }
     }
 
     fn generate_tool_name(&self, api_name: &str, method: &str, path: &str) -> String {
@@ -651,6 +914,172 @@ impl DynamicApiServer {
         info!("Found {} APIs matching criteria", filtered_apis.len());
         Ok(result)
     }
+
+    fn format_security_info(&self, security_info: &SecurityInfo) -> Value {
+        let schemes: Vec<Value> = security_info
+            .schemes
+            .iter()
+            .map(|scheme| {
+                let mut scheme_obj = serde_json::Map::new();
+                scheme_obj.insert("name".to_string(), json!(scheme.name));
+                scheme_obj.insert("type".to_string(), json!(scheme.scheme_type));
+
+                if let Some(desc) = &scheme.description {
+                    scheme_obj.insert("description".to_string(), json!(desc));
+                }
+
+                match &scheme.details {
+                    SecuritySchemeDetails::ApiKey {
+                        location,
+                        parameter_name,
+                    } => {
+                        scheme_obj.insert("location".to_string(), json!(location));
+                        scheme_obj.insert("parameter_name".to_string(), json!(parameter_name));
+                    }
+                    SecuritySchemeDetails::Http {
+                        scheme: http_scheme,
+                        bearer_format,
+                    } => {
+                        scheme_obj.insert("scheme".to_string(), json!(http_scheme));
+                        if let Some(format) = bearer_format {
+                            scheme_obj.insert("bearer_format".to_string(), json!(format));
+                        }
+                    }
+                    SecuritySchemeDetails::OAuth2 { flows } => {
+                        let flows_array: Vec<Value> = flows
+                            .iter()
+                            .map(|flow| {
+                                let mut flow_obj = serde_json::Map::new();
+                                flow_obj.insert("type".to_string(), json!(flow.flow_type));
+                                if let Some(auth_url) = &flow.authorization_url {
+                                    flow_obj
+                                        .insert("authorization_url".to_string(), json!(auth_url));
+                                }
+                                if let Some(token_url) = &flow.token_url {
+                                    flow_obj.insert("token_url".to_string(), json!(token_url));
+                                }
+                                if !flow.scopes.is_empty() {
+                                    let scopes: Vec<String> =
+                                        flow.scopes.iter().map(|(name, _)| name.clone()).collect();
+                                    flow_obj.insert("scopes".to_string(), json!(scopes));
+                                }
+                                json!(flow_obj)
+                            })
+                            .collect();
+                        scheme_obj.insert("flows".to_string(), json!(flows_array));
+                    }
+                    SecuritySchemeDetails::OpenIdConnect { connect_url } => {
+                        scheme_obj.insert("openid_connect_url".to_string(), json!(connect_url));
+                    }
+                    SecuritySchemeDetails::MutualTLS => {
+                        // No additional details for mTLS
+                    }
+                }
+
+                json!(scheme_obj)
+            })
+            .collect();
+
+        let global_reqs: Vec<Value> = security_info
+            .global_security
+            .iter()
+            .map(|req| {
+                json!({
+                    "scheme": req.scheme_name,
+                    "scopes": req.scopes
+                })
+            })
+            .collect();
+
+        json!({
+            "schemes": schemes,
+            "global_requirements": global_reqs
+        })
+    }
+
+    async fn get_api_security_info(&self, api_name: &str) -> Result<Value> {
+        info!("Getting security info for API: {}", api_name);
+
+        // Fetch API list from APIs.guru
+        let api_list_url = "https://api.apis.guru/v2/list.json";
+        let response = self
+            .http_client
+            .get(api_list_url)
+            .send()
+            .await
+            .context("Failed to fetch API list")?;
+
+        let api_list: HashMap<String, ApiGuruApi> =
+            response.json().await.context("Failed to parse API list")?;
+
+        let api_info = api_list
+            .get(api_name)
+            .ok_or_else(|| anyhow::anyhow!("API '{}' not found", api_name))?;
+
+        let preferred_version = &api_info.preferred;
+        let version_info = api_info
+            .versions
+            .get(preferred_version)
+            .ok_or_else(|| anyhow::anyhow!("Version '{}' not found", preferred_version))?;
+
+        // Fetch OpenAPI specification
+        let spec_url = &version_info.swagger_url;
+        let spec_response = self
+            .http_client
+            .get(spec_url)
+            .send()
+            .await
+            .context("Failed to fetch OpenAPI spec")?;
+
+        let spec_text = spec_response.text().await.context("Failed to read spec")?;
+        let spec_json: serde_json::Value =
+            serde_json::from_str(&spec_text).context("Failed to parse spec JSON")?;
+
+        let security_info = if let Some(_ver) = spec_json.get("openapi") {
+            // OpenAPI v3.x
+            let openapi_spec: OpenAPI =
+                serde_json::from_value(spec_json).context("Failed to parse OpenAPI v3 spec")?;
+            self.extract_security_info_v3(&openapi_spec)
+        } else if let Some(_ver) = spec_json.get("swagger") {
+            // Swagger 2.0 (OpenAPI v2)
+            let openapi_v2_spec: OpenApiV2 =
+                serde_json::from_value(spec_json).context("Failed to parse Swagger 2.0 spec")?;
+            self.extract_security_info_v2(&openapi_v2_spec)
+        } else {
+            return Err(anyhow::anyhow!("Unknown OpenAPI/Swagger version"));
+        };
+
+        let result = if let Some(security) = security_info {
+            let formatted_security = self.format_security_info(&security);
+            json!({
+                "api_name": api_name,
+                "version": version_info.info.version,
+                "openapi_version": version_info.openapi_ver,
+                "security": formatted_security,
+                "summary": {
+                    "has_security": true,
+                    "scheme_count": security.schemes.len(),
+                    "global_requirements": !security.global_security.is_empty(),
+                    "scheme_types": security.schemes.iter().map(|s| s.scheme_type.clone()).collect::<Vec<_>>()
+                }
+            })
+        } else {
+            json!({
+                "api_name": api_name,
+                "version": version_info.info.version,
+                "openapi_version": version_info.openapi_ver,
+                "security": null,
+                "summary": {
+                    "has_security": false,
+                    "scheme_count": 0,
+                    "global_requirements": false,
+                    "scheme_types": []
+                }
+            })
+        };
+
+        Ok(result)
+    }
 }
 
 impl ServerHandler for DynamicApiServer {
@@ -661,7 +1090,7 @@ impl ServerHandler for DynamicApiServer {
                 .enable_tools()
                 .build(),
             server_info: Implementation::from_build_env(),
-            instructions: Some("This server dynamically generates MCP tools from OpenAPI specifications fetched from APIs.guru. Use the 'list_apis' tool to discover available APIs, then use the 'load_api' tool to load an API and generate tools for it.".to_string()),
+            instructions: Some("This server dynamically generates MCP tools from OpenAPI specifications fetched from APIs.guru. Use 'list_apis' to discover available APIs, 'get_api_security' to check authentication requirements, then 'load_api' to load an API and generate tools for it.".to_string()),
         }
     }
 
@@ -707,6 +1136,32 @@ impl ServerHandler for DynamicApiServer {
                 "List available APIs from APIs.guru with optional category filtering".into(),
             ),
             input_schema: Arc::new(list_apis_json_object),
+            annotations: None,
+        });
+
+        // Add the built-in get_api_security tool
+        let get_security_schema = serde_json::json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "type": "object",
+            "properties": {
+                "api_name": {
+                    "type": "string",
+                    "description": "The name of the API to get security information for"
+                }
+            },
+            "required": ["api_name"],
+            "additionalProperties": false
+        });
+
+        let get_security_json_object =
+            serde_json::from_value::<JsonObject>(get_security_schema).unwrap();
+
+        tools.push(Tool {
+            name: "get_api_security".into(),
+            description: Some(
+                "Get detailed security/authentication requirements for a specific API".into(),
+            ),
+            input_schema: Arc::new(get_security_json_object),
             annotations: None,
         });
 
@@ -825,6 +1280,25 @@ impl ServerHandler for DynamicApiServer {
                     )])),
                     Err(e) => Ok(CallToolResult::error(vec![Content::text(format!(
                         "Failed to list APIs: {}",
+                        e
+                    ))])),
+                }
+            }
+            "get_api_security" => {
+                let api_name = request
+                    .arguments
+                    .as_ref()
+                    .and_then(|args| args.get("api_name"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| McpError::invalid_request("Missing api_name parameter", None))?;
+
+                match self.get_api_security_info(api_name).await {
+                    Ok(security_info) => Ok(CallToolResult::success(vec![Content::text(
+                        serde_json::to_string_pretty(&security_info)
+                            .unwrap_or_else(|_| format!("{:?}", security_info)),
+                    )])),
+                    Err(e) => Ok(CallToolResult::error(vec![Content::text(format!(
+                        "Failed to get API security info: {}",
                         e
                     ))])),
                 }
