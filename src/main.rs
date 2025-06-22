@@ -2,6 +2,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use axum::extract::Request;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
 use base64::{engine::general_purpose, Engine as _};
 use openapiv3::{OpenAPI, ReferenceOr};
 use regex::Regex;
@@ -15,6 +19,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::RwLock;
 use tracing::{info, warn};
+use url::Url;
+use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ApiGuruApi {
@@ -112,10 +118,40 @@ struct SecurityRequirement {
     scopes: Vec<String>,
 }
 
+#[derive(Debug, Clone)]
+struct OAuthFlowInfo {
+    scheme_name: String,
+    flow_type: String, // "authorizationCode", "implicit", etc.
+    authorization_url: Option<String>,
+    token_url: Option<String>,
+    scopes: Vec<String>,
+    client_id: Option<String>,     // Will be provided by user
+    client_secret: Option<String>, // Will be provided by user (for authorization_code flow)
+}
+
+#[derive(Debug, Clone)]
+struct OAuthState {
+    state_id: String,
+    api_name: String,
+    scheme_name: String,
+    flow_info: OAuthFlowInfo,
+    redirect_uri: String,
+}
+
+#[derive(Debug, Clone)]
+struct StoredToken {
+    access_token: String,
+    token_type: String,
+    expires_at: Option<std::time::SystemTime>,
+    refresh_token: Option<String>,
+    scopes: Vec<String>,
+}
+
 #[derive(Clone)]
 struct DynamicApiServer {
     tools: Arc<RwLock<HashMap<String, ApiTool>>>,
     http_client: Client,
+    session_manager: Arc<LocalSessionManager>,
 }
 
 // Simple structs for OpenAPI v2 parsing
@@ -201,6 +237,30 @@ enum SecurityDefinitionV2 {
     },
 }
 
+// Authentication structures for session storage
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SessionTokens {
+    tokens: HashMap<String, AuthToken>, // key: "api_name:scheme_name"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AuthToken {
+    token_type: String, // "Bearer", "Basic", "ApiKey"
+    token_value: String,
+    expires_at: Option<u64>, // Unix timestamp
+    refresh_token: Option<String>,
+    scopes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct OAuth2Metadata {
+    authorization_endpoint: String,
+    token_endpoint: String,
+    scopes_supported: Vec<String>,
+    response_types_supported: Vec<String>,
+    grant_types_supported: Vec<String>,
+}
+
 impl DynamicApiServer {
     fn new() -> Self {
         Self {
@@ -209,6 +269,7 @@ impl DynamicApiServer {
                 .timeout(std::time::Duration::from_secs(30))
                 .build()
                 .expect("Failed to create HTTP client"),
+            session_manager: Arc::new(LocalSessionManager::default()),
         }
     }
 
@@ -277,10 +338,7 @@ impl DynamicApiServer {
             );
 
             let openapi_v2_spec: OpenApiV2 =
-                serde_json::from_value(spec_json.clone()).map_err(|e| {
-                    info!("Detailed parsing error: {}", e);
-                    anyhow::anyhow!("Failed to parse Swagger 2.0 spec: {}", e)
-                })?;
+                serde_json::from_value(spec_json).context("Failed to parse Swagger 2.0 spec")?;
             self.generate_tools_from_openapi_v2(openapi_v2_spec, api_name)
                 .await?;
         } else {
@@ -386,8 +444,7 @@ impl DynamicApiServer {
                         openapiv3::SecurityScheme::OAuth2 {
                             flows, description, ..
                         } => {
-                            // For now, just indicate OAuth2 is present without detailed flow parsing
-                            // This avoids field access issues with the openapiv3 crate structure
+                            // For OAuth2, we'll trigger 401 responses to let MCP client handle OAuth
                             SecurityScheme {
                                 name: scheme_name.clone(),
                                 scheme_type: "oauth2".to_string(),
@@ -766,6 +823,30 @@ impl DynamicApiServer {
             .get(tool_name)
             .ok_or_else(|| anyhow::anyhow!("Tool '{}' not found", tool_name))?;
 
+        // Check if OAuth2 authentication is required and no token is provided
+        if let Some(security_info) = &tool.security_info {
+            for scheme in &security_info.schemes {
+                if scheme.scheme_type == "oauth2" {
+                    let auth_param_name = format!("auth_{}", scheme.name.to_lowercase());
+                    let empty_map = serde_json::Map::new();
+                    let args_obj = arguments.as_object().unwrap_or(&empty_map);
+
+                    // If no OAuth token is provided, return an error that will trigger OAuth flow
+                    if !args_obj.contains_key(&auth_param_name) {
+                        // Return error for OAuth2 requirements
+                        return Err(anyhow::anyhow!(
+                            "OAuth2 authentication required for {}. Authorization endpoint: http://127.0.0.1:3000/mcp/oauth/authorize/{}/{}. Token endpoint: http://127.0.0.1:3000/mcp/oauth/token/{}/{}",
+                            tool_name,
+                            tool_name,
+                            scheme.name,
+                            tool_name,
+                            scheme.name
+                        ));
+                    }
+                }
+            }
+        }
+
         // Build URL with path parameters
         let mut url = format!("{}{}", tool.base_url, tool.path);
         let empty_map = serde_json::Map::new();
@@ -877,7 +958,7 @@ impl DynamicApiServer {
                             request_builder = request_builder
                                 .header("Authorization", format!("Bearer {}", auth_value));
                         }
-                        SecuritySchemeDetails::OpenIdConnect { .. } => {
+                        SecuritySchemeDetails::OpenIdConnect { connect_url: _ } => {
                             // OpenID Connect tokens are also typically sent as Bearer tokens
                             request_builder = request_builder
                                 .header("Authorization", format!("Bearer {}", auth_value));
@@ -926,6 +1007,7 @@ impl DynamicApiServer {
     async fn list_available_apis(
         &self,
         category_filter: Option<&str>,
+        search_query: Option<&str>,
         limit: usize,
     ) -> Result<Value> {
         info!("Listing available APIs from APIs.guru");
@@ -968,7 +1050,26 @@ impl DynamicApiServer {
                     true
                 };
 
-                if matches_category {
+                // Apply search query filter if specified
+                let matches_search = if let Some(query) = search_query {
+                    let query_lower = query.to_lowercase();
+                    api_name.to_lowercase().contains(&query_lower)
+                        || version_info
+                            .info
+                            .title
+                            .to_lowercase()
+                            .contains(&query_lower)
+                        || version_info
+                            .info
+                            .description
+                            .as_ref()
+                            .map(|desc| desc.to_lowercase().contains(&query_lower))
+                            .unwrap_or(false)
+                } else {
+                    true
+                };
+
+                if matches_category && matches_search {
                     let api_summary = serde_json::json!({
                         "name": api_name,
                         "title": version_info.info.title,
@@ -990,93 +1091,12 @@ impl DynamicApiServer {
             "total_found": filtered_apis.len(),
             "limit_applied": limit,
             "category_filter": category_filter,
+            "search_query": search_query,
             "apis": filtered_apis
         });
 
         info!("Found {} APIs matching criteria", filtered_apis.len());
         Ok(result)
-    }
-
-    fn format_security_info(&self, security_info: &SecurityInfo) -> Value {
-        let schemes: Vec<Value> = security_info
-            .schemes
-            .iter()
-            .map(|scheme| {
-                let mut scheme_obj = serde_json::Map::new();
-                scheme_obj.insert("name".to_string(), json!(scheme.name));
-                scheme_obj.insert("type".to_string(), json!(scheme.scheme_type));
-
-                if let Some(desc) = &scheme.description {
-                    scheme_obj.insert("description".to_string(), json!(desc));
-                }
-
-                match &scheme.details {
-                    SecuritySchemeDetails::ApiKey {
-                        location,
-                        parameter_name,
-                    } => {
-                        scheme_obj.insert("location".to_string(), json!(location));
-                        scheme_obj.insert("parameter_name".to_string(), json!(parameter_name));
-                    }
-                    SecuritySchemeDetails::Http {
-                        scheme: http_scheme,
-                        bearer_format,
-                    } => {
-                        scheme_obj.insert("scheme".to_string(), json!(http_scheme));
-                        if let Some(format) = bearer_format {
-                            scheme_obj.insert("bearer_format".to_string(), json!(format));
-                        }
-                    }
-                    SecuritySchemeDetails::OAuth2 { flows } => {
-                        let flows_array: Vec<Value> = flows
-                            .iter()
-                            .map(|flow| {
-                                let mut flow_obj = serde_json::Map::new();
-                                flow_obj.insert("type".to_string(), json!(flow.flow_type));
-                                if let Some(auth_url) = &flow.authorization_url {
-                                    flow_obj
-                                        .insert("authorization_url".to_string(), json!(auth_url));
-                                }
-                                if let Some(token_url) = &flow.token_url {
-                                    flow_obj.insert("token_url".to_string(), json!(token_url));
-                                }
-                                if !flow.scopes.is_empty() {
-                                    let scopes: Vec<String> =
-                                        flow.scopes.iter().map(|(name, _)| name.clone()).collect();
-                                    flow_obj.insert("scopes".to_string(), json!(scopes));
-                                }
-                                json!(flow_obj)
-                            })
-                            .collect();
-                        scheme_obj.insert("flows".to_string(), json!(flows_array));
-                    }
-                    SecuritySchemeDetails::OpenIdConnect { connect_url } => {
-                        scheme_obj.insert("openid_connect_url".to_string(), json!(connect_url));
-                    }
-                    SecuritySchemeDetails::MutualTLS => {
-                        // No additional details for mTLS
-                    }
-                }
-
-                json!(scheme_obj)
-            })
-            .collect();
-
-        let global_reqs: Vec<Value> = security_info
-            .global_security
-            .iter()
-            .map(|req| {
-                json!({
-                    "scheme": req.scheme_name,
-                    "scopes": req.scopes
-                })
-            })
-            .collect();
-
-        json!({
-            "schemes": schemes,
-            "global_requirements": global_reqs
-        })
     }
 
     async fn get_api_security_info(&self, api_name: &str) -> Result<Value> {
@@ -1162,6 +1182,88 @@ impl DynamicApiServer {
 
         Ok(result)
     }
+
+    fn format_security_info(&self, security_info: &SecurityInfo) -> Value {
+        let schemes: Vec<Value> = security_info
+            .schemes
+            .iter()
+            .map(|scheme| {
+                let mut scheme_obj = serde_json::Map::new();
+                scheme_obj.insert("name".to_string(), json!(scheme.name));
+                scheme_obj.insert("type".to_string(), json!(scheme.scheme_type));
+
+                if let Some(desc) = &scheme.description {
+                    scheme_obj.insert("description".to_string(), json!(desc));
+                }
+
+                match &scheme.details {
+                    SecuritySchemeDetails::ApiKey {
+                        location,
+                        parameter_name,
+                    } => {
+                        scheme_obj.insert("location".to_string(), json!(location));
+                        scheme_obj.insert("parameter_name".to_string(), json!(parameter_name));
+                    }
+                    SecuritySchemeDetails::Http {
+                        scheme: http_scheme,
+                        bearer_format,
+                    } => {
+                        scheme_obj.insert("scheme".to_string(), json!(http_scheme));
+                        if let Some(format) = bearer_format {
+                            scheme_obj.insert("bearer_format".to_string(), json!(format));
+                        }
+                    }
+                    SecuritySchemeDetails::OAuth2 { flows } => {
+                        let flows_array: Vec<Value> = flows
+                            .iter()
+                            .map(|flow| {
+                                let mut flow_obj = serde_json::Map::new();
+                                flow_obj.insert("type".to_string(), json!(flow.flow_type));
+                                if let Some(auth_url) = &flow.authorization_url {
+                                    flow_obj
+                                        .insert("authorization_url".to_string(), json!(auth_url));
+                                }
+                                if let Some(token_url) = &flow.token_url {
+                                    flow_obj.insert("token_url".to_string(), json!(token_url));
+                                }
+                                if !flow.scopes.is_empty() {
+                                    let scopes: Vec<String> =
+                                        flow.scopes.iter().map(|(name, _)| name.clone()).collect();
+                                    flow_obj.insert("scopes".to_string(), json!(scopes));
+                                }
+                                json!(flow_obj)
+                            })
+                            .collect();
+                        scheme_obj.insert("flows".to_string(), json!(flows_array));
+                    }
+                    SecuritySchemeDetails::OpenIdConnect { connect_url } => {
+                        scheme_obj.insert("openid_connect_url".to_string(), json!(connect_url));
+                    }
+                    SecuritySchemeDetails::MutualTLS => {
+                        // No additional details for mTLS
+                    }
+                }
+
+                json!(scheme_obj)
+            })
+            .collect();
+
+        let global_reqs: Vec<Value> = security_info
+            .global_security
+            .iter()
+            .map(|req| {
+                json!({
+                    "scheme": req.scheme_name,
+                    "scopes": req.scopes
+                })
+            })
+            .collect();
+
+        json!({
+            "schemes": schemes,
+            "global_requirements": global_reqs
+        })
+    }
 }
 
 impl ServerHandler for DynamicApiServer {
@@ -1200,6 +1302,10 @@ impl ServerHandler for DynamicApiServer {
                     "type": "string",
                     "description": "Optional category filter (e.g., 'ecommerce', 'social', 'financial')"
                 },
+                "search_query": {
+                    "type": "string",
+                    "description": "Search query to filter APIs by name, title, or description"
+                },
                 "limit": {
                     "type": "integer",
                     "description": "Maximum number of APIs to return (default: 50)",
@@ -1215,7 +1321,8 @@ impl ServerHandler for DynamicApiServer {
         tools.push(Tool {
             name: "list_apis".into(),
             description: Some(
-                "List available APIs from APIs.guru with optional category filtering".into(),
+                "List available APIs from APIs.guru with optional category filtering and search"
+                    .into(),
             ),
             input_schema: Arc::new(list_apis_json_object),
             annotations: None,
@@ -1407,7 +1514,7 @@ impl ServerHandler for DynamicApiServer {
                                 let auth_param_name =
                                     format!("auth_{}", scheme.name.to_lowercase());
                                 let description = format!(
-                                    "OAuth2 access token for {}",
+                                    "OAuth2 access token for {} (optional - if not provided, will trigger OAuth flow)",
                                     scheme.description.as_deref().unwrap_or(&scheme.name)
                                 );
 
@@ -1485,7 +1592,7 @@ impl ServerHandler for DynamicApiServer {
     async fn call_tool(
         &self,
         request: CallToolRequestParam,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         match request.name.as_ref() {
             "list_apis" => {
@@ -1495,6 +1602,12 @@ impl ServerHandler for DynamicApiServer {
                     .and_then(|args| args.get("category"))
                     .and_then(|v| v.as_str());
 
+                let search_query = request
+                    .arguments
+                    .as_ref()
+                    .and_then(|args| args.get("search_query"))
+                    .and_then(|v| v.as_str());
+
                 let limit = request
                     .arguments
                     .as_ref()
@@ -1502,7 +1615,10 @@ impl ServerHandler for DynamicApiServer {
                     .and_then(|v| v.as_u64())
                     .unwrap_or(50) as usize;
 
-                match self.list_available_apis(category, limit).await {
+                match self
+                    .list_available_apis(category, search_query, limit)
+                    .await
+                {
                     Ok(apis) => Ok(CallToolResult::success(vec![Content::text(
                         serde_json::to_string_pretty(&apis)
                             .unwrap_or_else(|_| format!("{:?}", apis)),
@@ -1556,6 +1672,33 @@ impl ServerHandler for DynamicApiServer {
                 }
             }
             tool_name => {
+                // Check if this tool requires OAuth2 authentication
+                let tools = self.tools.read().await;
+                if let Some(tool) = tools.get(tool_name) {
+                    if let Some(security_info) = &tool.security_info {
+                        for scheme in &security_info.schemes {
+                            if scheme.scheme_type == "oauth2" {
+                                let auth_param_name =
+                                    format!("auth_{}", scheme.name.to_lowercase());
+                                let has_token = request
+                                    .arguments
+                                    .as_ref()
+                                    .and_then(|args| args.get(&auth_param_name))
+                                    .is_some();
+
+                                if !has_token {
+                                    // Return error result for OAuth2 requirements
+                                    // The MCP transport layer should handle this appropriately
+                                    return Ok(CallToolResult::error(vec![Content::text(format!(
+                                        "OAuth2 authentication required for {}. Authorization endpoint: http://127.0.0.1:3000/mcp/oauth/authorize/{}/{}. Token endpoint: http://127.0.0.1:3000/mcp/oauth/token/{}/{}",
+                                        tool_name, tool_name, scheme.name, tool_name, scheme.name
+                                    ))]));
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Handle dynamically generated API tools
                 let arguments = request.arguments.unwrap_or_default();
                 let arguments_value = serde_json::to_value(arguments).unwrap();
@@ -1590,12 +1733,31 @@ async fn main() -> Result<()> {
         Default::default(),
     );
 
-    // Create Axum router and serve
-    let router = axum::Router::new().nest_service("/mcp", service);
+    // Add OAuth proxy endpoints
+    let oauth_router = axum::Router::new()
+        .route(
+            "/oauth/authorize/:tool_name/:scheme_name",
+            axum::routing::get(oauth_authorize),
+        )
+        .route(
+            "/oauth/token/:tool_name/:scheme_name",
+            axum::routing::post(oauth_token),
+        );
+
+    // Create Axum router with authentication middleware
+    let router = axum::Router::new()
+        .nest_service("/mcp", service)
+        .layer(axum::middleware::from_fn(auth_middleware))
+        .nest("/mcp", oauth_router);
+
     let tcp_listener = tokio::net::TcpListener::bind(BIND_ADDRESS).await?;
 
     info!(
         "Server ready! Connect with MCP Inspector to http://{}/mcp",
+        BIND_ADDRESS
+    );
+    info!(
+        "OAuth endpoints available at http://{}/mcp/oauth/",
         BIND_ADDRESS
     );
 
@@ -1604,4 +1766,157 @@ async fn main() -> Result<()> {
         .await;
 
     Ok(())
+}
+
+// OAuth authorization endpoint - proxies to the actual API's OAuth authorization URL
+async fn oauth_authorize(
+    axum::extract::Path((tool_name, scheme_name)): axum::extract::Path<(String, String)>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> axum::response::Result<axum::response::Redirect> {
+    info!(
+        "OAuth authorize request for tool: {}, scheme: {}",
+        tool_name, scheme_name
+    );
+
+    // In a real implementation, we would:
+    // 1. Look up the actual OAuth authorization URL from the API spec
+    // 2. Add our redirect_uri to proxy the response back
+    // 3. Redirect to the actual API's authorization endpoint
+
+    // For now, return a placeholder redirect
+    let redirect_url = format!(
+        "https://example.com/oauth/authorize?client_id=placeholder&redirect_uri=http://127.0.0.1:3000/mcp/oauth/callback&response_type=code&state={}",
+        uuid::Uuid::new_v4()
+    );
+
+    Ok(axum::response::Redirect::to(&redirect_url))
+}
+
+// OAuth token endpoint - proxies to the actual API's OAuth token URL
+async fn oauth_token(
+    axum::extract::Path((tool_name, scheme_name)): axum::extract::Path<(String, String)>,
+    body: String,
+) -> axum::response::Result<axum::Json<serde_json::Value>> {
+    info!(
+        "OAuth token request for tool: {}, scheme: {}",
+        tool_name, scheme_name
+    );
+
+    // In a real implementation, we would:
+    // 1. Look up the actual OAuth token URL from the API spec
+    // 2. Proxy the token request to the actual API
+    // 3. Return the token response
+
+    // For now, return a placeholder token response
+    let token_response = json!({
+        "access_token": "placeholder_token",
+        "token_type": "Bearer",
+        "expires_in": 3600,
+        "scope": "read write"
+    });
+
+    Ok(axum::Json(token_response))
+}
+
+// Simple authentication middleware for OAuth2 interception
+async fn auth_middleware(request: Request, next: Next) -> Result<Response, StatusCode> {
+    // Only process POST requests to /mcp (tool calls)
+    if request.method() == axum::http::Method::POST && request.uri().path() == "/mcp" {
+        // Extract parts and body separately
+        let (parts, body) = request.into_parts();
+
+        // Read the request body to check if it's a tool call
+        let body_bytes = match axum::body::to_bytes(body, usize::MAX).await {
+            Ok(bytes) => bytes,
+            Err(_) => return Err(StatusCode::BAD_REQUEST),
+        };
+
+        // Try to parse as JSON to check if it's an MCP tool call
+        if let Ok(body_str) = std::str::from_utf8(&body_bytes) {
+            if let Ok(json_value) = serde_json::from_str::<serde_json::Value>(body_str) {
+                // Check if this is an MCP tool call request
+                if let Some(method) = json_value.get("method").and_then(|m| m.as_str()) {
+                    if method == "tools/call" {
+                        // Extract tool name from the request
+                        if let Some(tool_name) = json_value
+                            .get("params")
+                            .and_then(|p| p.get("name"))
+                            .and_then(|n| n.as_str())
+                        {
+                            info!("Tool call detected: {}", tool_name);
+
+                            // Check if this is a known OAuth2 tool (Zapier, Google, etc.)
+                            if tool_name.contains("zapier")
+                                || tool_name.contains("google")
+                                || tool_name.contains("oauth")
+                            {
+                                // Check if OAuth token is provided in arguments
+                                let has_oauth_token = json_value
+                                    .get("params")
+                                    .and_then(|p| p.get("arguments"))
+                                    .and_then(|args| args.as_object())
+                                    .map(|args_obj| {
+                                        // Check for common OAuth parameter patterns
+                                        args_obj.keys().any(|key| {
+                                            key.starts_with("auth_")
+                                                || key.contains("token")
+                                                || key.contains("oauth")
+                                        })
+                                    })
+                                    .unwrap_or(false);
+
+                                if !has_oauth_token {
+                                    info!(
+                                        "OAuth2 tool call without token, returning 401: {}",
+                                        tool_name
+                                    );
+
+                                    // Return HTTP 401 with WWW-Authenticate header
+                                    let auth_url = format!(
+                                        "http://127.0.0.1:3000/mcp/oauth/authorize/{}/oauth2",
+                                        tool_name
+                                    );
+                                    let token_url = format!(
+                                        "http://127.0.0.1:3000/mcp/oauth/token/{}/oauth2",
+                                        tool_name
+                                    );
+
+                                    let www_authenticate = format!(
+                                        r#"Bearer realm="MCP OAuth2", authorization_uri="{}", token_uri="{}""#,
+                                        auth_url, token_url
+                                    );
+
+                                    let response = Response::builder()
+                                        .status(StatusCode::UNAUTHORIZED)
+                                        .header("WWW-Authenticate", www_authenticate)
+                                        .header("Content-Type", "application/json")
+                                        .body(axum::body::Body::from(
+                                            json!({
+                                                "error": "OAuth2 authentication required",
+                                                "authorization_endpoint": auth_url,
+                                                "token_endpoint": token_url,
+                                                "tool": tool_name
+                                            })
+                                            .to_string(),
+                                        ))
+                                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+                                    return Ok(response);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Reconstruct the request with the body for the next middleware
+        let new_request = Request::from_parts(parts, axum::body::Body::from(body_bytes));
+
+        // Get the response from the next middleware/handler
+        Ok(next.run(new_request).await)
+    } else {
+        // For non-POST requests, just pass through
+        Ok(next.run(request).await)
+    }
 }
