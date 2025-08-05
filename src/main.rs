@@ -3,9 +3,9 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use axum::extract::Request;
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::StatusCode;
 use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use base64::{engine::general_purpose, Engine as _};
 use openapiv3::{OpenAPI, ReferenceOr};
 use regex::Regex;
@@ -19,8 +19,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::RwLock;
 use tracing::{info, warn};
-use url::Url;
-use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ApiGuruApi {
@@ -54,7 +52,6 @@ struct ApiGuruInfo {
 
 #[derive(Debug, Clone)]
 struct ApiTool {
-    name: String,
     description: String,
     path: String,
     method: String,
@@ -101,7 +98,6 @@ enum SecuritySchemeDetails {
     OpenIdConnect {
         connect_url: String,
     },
-    MutualTLS,
 }
 
 #[derive(Debug, Clone)]
@@ -118,40 +114,10 @@ struct SecurityRequirement {
     scopes: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
-struct OAuthFlowInfo {
-    scheme_name: String,
-    flow_type: String, // "authorizationCode", "implicit", etc.
-    authorization_url: Option<String>,
-    token_url: Option<String>,
-    scopes: Vec<String>,
-    client_id: Option<String>,     // Will be provided by user
-    client_secret: Option<String>, // Will be provided by user (for authorization_code flow)
-}
-
-#[derive(Debug, Clone)]
-struct OAuthState {
-    state_id: String,
-    api_name: String,
-    scheme_name: String,
-    flow_info: OAuthFlowInfo,
-    redirect_uri: String,
-}
-
-#[derive(Debug, Clone)]
-struct StoredToken {
-    access_token: String,
-    token_type: String,
-    expires_at: Option<std::time::SystemTime>,
-    refresh_token: Option<String>,
-    scopes: Vec<String>,
-}
-
 #[derive(Clone)]
 struct DynamicApiServer {
     tools: Arc<RwLock<HashMap<String, ApiTool>>>,
     http_client: Client,
-    session_manager: Arc<LocalSessionManager>,
 }
 
 // Simple structs for OpenAPI v2 parsing
@@ -193,8 +159,6 @@ enum ParameterV2 {
         location: String,
         required: Option<bool>,
         description: Option<String>,
-        #[serde(rename = "type")]
-        param_type: Option<String>,
     },
     Reference {
         #[serde(rename = "$ref")]
@@ -209,8 +173,6 @@ struct ParameterDefinition {
     location: String,
     required: Option<bool>,
     description: Option<String>,
-    #[serde(rename = "type")]
-    param_type: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -269,7 +231,6 @@ impl DynamicApiServer {
                 .timeout(std::time::Duration::from_secs(30))
                 .build()
                 .expect("Failed to create HTTP client"),
-            session_manager: Arc::new(LocalSessionManager::default()),
         }
     }
 
@@ -375,6 +336,9 @@ impl DynamicApiServer {
         // Extract security information
         let security_info = self.extract_security_info_v3(&openapi);
 
+        // Pre-compile regex outside the loop to avoid recompilation
+        let path_param_regex = Regex::new(r"\{([^}]+)\}").unwrap();
+
         let paths = &openapi.paths;
         for (path, path_item_ref) in paths.iter() {
             let path_item = match path_item_ref {
@@ -384,10 +348,9 @@ impl DynamicApiServer {
             for (method, operation) in path_item.iter() {
                 let tool_name = self.generate_tool_name(api_name, method, path);
                 let description = self.generate_tool_description(operation, method, path);
-                let parameters = self.extract_parameters(operation, path);
+                let parameters = self.extract_parameters(operation, path, &path_param_regex);
 
                 let api_tool = ApiTool {
-                    name: tool_name.clone(),
                     description,
                     path: path.to_string(),
                     method: method.to_uppercase(),
@@ -441,9 +404,7 @@ impl DynamicApiServer {
                                 bearer_format: bearer_format.clone(),
                             },
                         },
-                        openapiv3::SecurityScheme::OAuth2 {
-                            flows, description, ..
-                        } => {
+                        openapiv3::SecurityScheme::OAuth2 { description, .. } => {
                             // For OAuth2, we'll trigger 401 responses to let MCP client handle OAuth
                             SecurityScheme {
                                 name: scheme_name.clone(),
@@ -530,6 +491,10 @@ impl DynamicApiServer {
 
         if let Some(paths) = &openapi.paths {
             info!("Found {} paths in v2 spec", paths.len());
+
+            // Pre-compile regex outside the loop to avoid recompilation
+            let path_param_regex = Regex::new(r"\{([^}]+)\}").unwrap();
+
             for (path, path_item) in paths.iter() {
                 info!("Processing path: {}", path);
                 // For each HTTP method
@@ -550,7 +515,6 @@ impl DynamicApiServer {
                             .unwrap_or_else(|| format!("{} {}", method.to_uppercase(), path));
                         let mut parameters = Vec::new();
                         // Path parameters
-                        let path_param_regex = Regex::new(r"\{([^}]+)\}").unwrap();
                         for cap in path_param_regex.captures_iter(path) {
                             let param_name = &cap[1];
                             parameters.push(ApiParameter {
@@ -570,7 +534,6 @@ impl DynamicApiServer {
                                         location,
                                         required,
                                         description,
-                                        ..
                                     } => {
                                         let parameter_type = match location.as_str() {
                                             "path" => "path",
@@ -642,7 +605,6 @@ impl DynamicApiServer {
                             }
                         }
                         let api_tool = ApiTool {
-                            name: tool_name.clone(),
                             description,
                             path: path.to_string(),
                             method: method.to_uppercase(),
@@ -786,10 +748,10 @@ impl DynamicApiServer {
         &self,
         operation: &openapiv3::Operation,
         path: &str,
+        path_param_regex: &Regex,
     ) -> Vec<ApiParameter> {
         let mut parameters = Vec::new();
         // Extract path parameters
-        let path_param_regex = Regex::new(r"\{([^}]+)\}").unwrap();
         for cap in path_param_regex.captures_iter(path) {
             let param_name = &cap[1];
             parameters.push(ApiParameter {
@@ -962,10 +924,6 @@ impl DynamicApiServer {
                             // OpenID Connect tokens are also typically sent as Bearer tokens
                             request_builder = request_builder
                                 .header("Authorization", format!("Bearer {}", auth_value));
-                        }
-                        SecuritySchemeDetails::MutualTLS => {
-                            // mTLS requires client certificate configuration, which we can't handle via parameters
-                            // This would need to be configured at the HTTP client level
                         }
                     }
                 }
@@ -1238,9 +1196,6 @@ impl DynamicApiServer {
                     }
                     SecuritySchemeDetails::OpenIdConnect { connect_url } => {
                         scheme_obj.insert("openid_connect_url".to_string(), json!(connect_url));
-                    }
-                    SecuritySchemeDetails::MutualTLS => {
-                        // No additional details for mTLS
                     }
                 }
 
@@ -1544,10 +1499,6 @@ impl ServerHandler for DynamicApiServer {
                                     }),
                                 );
                             }
-                            SecuritySchemeDetails::MutualTLS => {
-                                // For mTLS, we can't easily handle this via parameters
-                                // This would require client certificate configuration
-                            }
                         }
                     }
                 }
@@ -1592,7 +1543,7 @@ impl ServerHandler for DynamicApiServer {
     async fn call_tool(
         &self,
         request: CallToolRequestParam,
-        context: RequestContext<RoleServer>,
+        _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         match request.name.as_ref() {
             "list_apis" => {
@@ -1733,6 +1684,12 @@ async fn main() -> Result<()> {
         Default::default(),
     );
 
+    // Add OAuth metadata discovery endpoint
+    let oauth_metadata_router = axum::Router::new().route(
+        "/.well-known/oauth-authorization-server",
+        axum::routing::get(oauth_metadata),
+    );
+
     // Add OAuth proxy endpoints
     let oauth_router = axum::Router::new()
         .route(
@@ -1748,7 +1705,8 @@ async fn main() -> Result<()> {
     let router = axum::Router::new()
         .nest_service("/mcp", service)
         .layer(axum::middleware::from_fn(auth_middleware))
-        .nest("/mcp", oauth_router);
+        .nest("/mcp", oauth_router)
+        .merge(oauth_metadata_router);
 
     let tcp_listener = tokio::net::TcpListener::bind(BIND_ADDRESS).await?;
 
@@ -1771,7 +1729,7 @@ async fn main() -> Result<()> {
 // OAuth authorization endpoint - proxies to the actual API's OAuth authorization URL
 async fn oauth_authorize(
     axum::extract::Path((tool_name, scheme_name)): axum::extract::Path<(String, String)>,
-    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+    axum::extract::Query(_params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> axum::response::Result<axum::response::Redirect> {
     info!(
         "OAuth authorize request for tool: {}, scheme: {}",
@@ -1795,7 +1753,7 @@ async fn oauth_authorize(
 // OAuth token endpoint - proxies to the actual API's OAuth token URL
 async fn oauth_token(
     axum::extract::Path((tool_name, scheme_name)): axum::extract::Path<(String, String)>,
-    body: String,
+    _body: String,
 ) -> axum::response::Result<axum::Json<serde_json::Value>> {
     info!(
         "OAuth token request for tool: {}, scheme: {}",
@@ -1919,4 +1877,48 @@ async fn auth_middleware(request: Request, next: Next) -> Result<Response, Statu
         // For non-POST requests, just pass through
         Ok(next.run(request).await)
     }
+}
+
+// OAuth metadata discovery endpoint - RFC8414 OAuth 2.0 Authorization Server Metadata
+async fn oauth_metadata() -> axum::response::Result<axum::Json<serde_json::Value>> {
+    info!("OAuth metadata discovery request");
+
+    // Return OAuth 2.0 Authorization Server Metadata according to RFC8414
+    let metadata = json!({
+        "issuer": "http://127.0.0.1:3000",
+        "authorization_endpoint": "http://127.0.0.1:3000/authorize",
+        "token_endpoint": "http://127.0.0.1:3000/token",
+        "registration_endpoint": "http://127.0.0.1:3000/register",
+        "response_types_supported": [
+            "code"
+        ],
+        "grant_types_supported": [
+            "authorization_code",
+            "client_credentials"
+        ],
+        "token_endpoint_auth_methods_supported": [
+            "client_secret_basic",
+            "client_secret_post",
+            "none"
+        ],
+        "code_challenge_methods_supported": [
+            "S256"
+        ],
+        "scopes_supported": [
+            "read",
+            "write"
+        ],
+        "subject_types_supported": [
+            "public"
+        ],
+        "id_token_signing_alg_values_supported": [
+            "RS256"
+        ],
+        "service_documentation": "http://127.0.0.1:3000/docs",
+        "ui_locales_supported": [
+            "en-US"
+        ]
+    });
+
+    Ok(axum::Json(metadata))
 }

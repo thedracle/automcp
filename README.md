@@ -196,4 +196,4 @@ This project is licensed under the MIT License.
 
 - [APIs.guru](https://apis.guru/) for providing the comprehensive API database
 - [Model Context Protocol](https://modelcontextprotocol.io/) for the MCP specification
-- [Rust MCP SDK](https://github.com/modelcontextprotocol/rust-sdk) for the Rust implementation 
+- [Rust MCP SDK](https://github.com/modelcontextprotocol/rust-sdk) for the Rust implementation for MCP 
